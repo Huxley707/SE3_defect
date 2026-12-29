@@ -172,6 +172,9 @@ def _parse_input(path: Path) -> dict:
         charge = meta["charge"]
 
     structure = _parse_input_structure(text)
+    filename_charge_mismatch = (
+        meta["charge"] is not None and charge is not None and meta["charge"] != charge
+    )
     # Compare only core numerical/functional settings. Spin and multiplicity
     # are recorded but deliberately not used as a ground-state assertion.
     settings = {
@@ -202,6 +205,7 @@ def _parse_input(path: Path) -> dict:
         "structure": structure,
         "settings": settings,
         "settings_signature": settings_signature,
+        "filename_charge_mismatch": filename_charge_mismatch,
         "n_atoms": len(structure),
         "composition": {str(k): int(v) for k, v in structure.composition.get_el_amt_dict().items()},
     }
@@ -430,6 +434,18 @@ def scan(inputs_root: Path, outputs_root: Path, output_dir: Path, tolerance: flo
                         "reason": f"defect_type_mismatch:{geometry['detected_kind']}!={expected}"
                     })
                     continue
+                tag = defect.get("species_tag")
+                observed = (
+                    geometry.get("removed_species") if expected == "vacancy" else
+                    geometry.get("added_species") if expected == "interstitial" else
+                    (geometry.get("changed_species") or [None, None])[1]
+                )
+                if tag and observed and tag != observed:
+                    rejected.append({
+                        "pristine_input": pristine["input_name"],
+                        "reason": f"defect_species_tag_mismatch:{observed}!={tag}"
+                    })
+                    continue
             if pristine["settings_signature"] != defect["settings_signature"]:
                 rejected.append({
                     "pristine_input": pristine["input_name"],
@@ -438,6 +454,22 @@ def scan(inputs_root: Path, outputs_root: Path, output_dir: Path, tolerance: flo
                 continue
             passing.append((pristine, geometry))
 
+        if defect.get("filename_charge_mismatch"):
+            unpaired.append({
+                "defect_input": defect["input_name"],
+                "material": defect.get("material"),
+                "charge": defect.get("charge"),
+                "reason": "filename_charge_disagrees_with_input_charge",
+            })
+            continue
+        if defect.get("settings", {}).get("run_type", "").upper() != "ENERGY":
+            unpaired.append({
+                "defect_input": defect["input_name"],
+                "material": defect.get("material"),
+                "charge": defect.get("charge"),
+                "reason": "run_type_is_not_confirmed_single_point_energy",
+            })
+            continue
         if not passing:
             unpaired.append({
                 "defect_input": defect["input_name"],
@@ -477,6 +509,11 @@ def scan(inputs_root: Path, outputs_root: Path, output_dir: Path, tolerance: flo
                 "candidate_pristine_inputs": [p["input_name"] for p, _ in equivalent],
             })
             continue
+        valid_energy_refs = [
+            (p, g) for p, g in valid_energy_refs
+            if p.get("settings", {}).get("run_type", "").upper() == "ENERGY"
+            and not p.get("filename_charge_mismatch")
+        ]
         if not valid_energy_refs:
             unpaired.append({
                 "defect_input": defect["input_name"],
@@ -574,7 +611,7 @@ def scan(inputs_root: Path, outputs_root: Path, output_dir: Path, tolerance: flo
     with (output_dir / "calculation_inventory.csv").open("w", newline="", encoding="utf-8-sig") as f:
         fields = [
             "input_name", "material", "defect_type", "species_tag", "charge",
-            "short_id", "project", "n_atoms", "composition", "output_match_status",
+            "short_id", "project", "filename_charge_mismatch", "n_atoms", "composition", "output_match_status",
             "output_path", "scf_converged", "normal_termination", "energy_Ha", "output_status",
         ]
         writer = csv.DictWriter(f, fieldnames=fields)
@@ -589,6 +626,7 @@ def scan(inputs_root: Path, outputs_root: Path, output_dir: Path, tolerance: flo
                 "charge": rec.get("charge"),
                 "short_id": rec.get("short_id"),
                 "project": rec.get("project"),
+                "filename_charge_mismatch": rec.get("filename_charge_mismatch"),
                 "n_atoms": rec["n_atoms"],
                 "composition": json.dumps(rec["composition"], ensure_ascii=False),
                 "output_match_status": rec["output_match_status"],
