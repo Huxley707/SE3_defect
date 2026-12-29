@@ -19,6 +19,7 @@ import textwrap
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import numpy as np
 from pymatgen.core.structure import Structure
 
 # ====================== 材料特定的CP2K参数预设 ======================
@@ -152,7 +153,6 @@ def _build_scf_section() -> str:
         "      SCF_GUESS ATOMIC",
         "      MAX_SCF 300",
         "      EPS_SCF 1.0E-5",
-        "      IGNORE_CONVERGENCE_FAILURE TRUE",
         "      &OT",
         "        MINIMIZER DIIS",
         "        PRECONDITIONER FULL_SINGLE_INVERSE",
@@ -353,19 +353,12 @@ def _build_cp2k_input(defect_record: dict,
     return textwrap.dedent(input_str)
 
 
-# ====================== 母体（无缺陷）结构支持 ======================
+# ====================== matched pristine reference validation ======================
 #
-# 缺陷结构目前没有做任何弛豫，所以完美晶体可以直接从缺陷记录自身的描述
-# "回填"重构出来，不需要额外读取/存储单独的host/bulk/pristine结构：
-#   - vacancy（空位）      : 把被移走的原子按记录的位置放回去
-#   - substitutional（替位）: 把替换进来的原子改回原来的元素
-#   - interstitial（间隙）  : 把插入进来的原子删掉
-# 电荷统一在写入时显式配平为0。
-#
-# 与 sampled JSON 字段对齐：
-#   vacancy        → defect_species (被移走的物种) + defect_frac_coords
-#   substitutional → original_species (宿主) + dopant_species (替位原子)
-#                   + defect_frac_coords（定位优先用唯一 dopant 匹配）
+# Every defect record must carry its own pristine_supercell generated with
+# the same supercell transformation. We intentionally do not reconstruct a
+# missing vacancy atom from primitive-cell fractional coordinates: those
+# coordinates do not belong to an arbitrary supercell coordinate frame.
 
 def _locate_defect_site_index(struct: Structure, defect_record: dict,
                                fallback_species: Optional[str]) -> int:
@@ -391,69 +384,87 @@ def _locate_defect_site_index(struct: Structure, defect_record: dict,
     return matches[0]
 
 
-def _reconstruct_pristine_structure(defect_record: dict, defect_struct: Structure) -> Structure:
-    """对单条缺陷记录的 defect_supercell 做回填，得到未弛豫的完美晶体。"""
-    struct = defect_struct.copy()
+def _validate_rigid_pair(
+        pristine: Structure, defect: Structure, defect_record: dict,
+        tolerance_angstrom: float = 1e-3) -> None:
+    """Validate same lattice and one-to-one periodic coordinates."""
+    if not np.allclose(
+        pristine.lattice.matrix, defect.lattice.matrix,
+        atol=1e-5, rtol=0
+    ):
+        raise ValueError("Pristine/defect lattice matrices differ.")
+
+    unmatched_pristine = set(range(len(pristine)))
+    matched_pairs = []
+    for defect_index, defect_site in enumerate(defect):
+        candidates = []
+        for pristine_index in unmatched_pristine:
+            distance = pristine.lattice.get_distance_and_image(
+                pristine[pristine_index].frac_coords, defect_site.frac_coords
+            )[0]
+            if distance <= tolerance_angstrom:
+                candidates.append(pristine_index)
+        if len(candidates) != 1:
+            raise ValueError(
+                f"Defect site {defect_index} has {len(candidates)} pristine matches; "
+                "rigid mapping must be one-to-one."
+            )
+        pristine_index = candidates[0]
+        unmatched_pristine.remove(pristine_index)
+        matched_pairs.append((pristine_index, defect_index))
+
     defect_type = (defect_record.get("defect_type") or "").lower()
-
-    # 原来（缺陷引入前）该位点上的元素
-    # vacancy 在 sampled JSON 里用 defect_species 表示被移走的物种；
-    # substitutional 用 original_species。
-    original_species = (defect_record.get("original_species")
-                        or defect_record.get("host_species")
-                        or defect_record.get("defect_species"))
-
-    # 缺陷引入的元素（vacancy 没有；substitutional 用 dopant_species）
-    defect_species = (defect_record.get("dopant_species")
-                      or defect_record.get("defect_species"))
+    changed = [
+        (pi, di) for pi, di in matched_pairs
+        if pristine[pi].specie != defect[di].specie
+    ]
+    unmatched_defect = set(range(len(defect))) - {di for _, di in matched_pairs}
 
     if defect_type == "vacancy":
-        if original_species is None:
-            raise ValueError("vacancy记录缺少 defect_species / original_species / host_species，"
-                              "不知道要把什么元素放回去")
-        frac_coords = (defect_record.get("defect_frac_coords")
-                       or defect_record.get("defect_site_frac_coords")
-                       or defect_record.get("vacancy_frac_coords"))
-        if frac_coords is None:
-            raise ValueError("vacancy记录缺少缺陷位置坐标"
-                              "（defect_frac_coords / vacancy_frac_coords），无法回填")
-        struct.append(original_species, frac_coords,
-                      coords_are_cartesian=False, validate_proximity=False)
-
+        expected = defect_record.get("defect_species") or defect_record.get("original_species")
+        if len(unmatched_pristine) != 1 or unmatched_defect or changed:
+            raise ValueError("Vacancy pair must differ by exactly one removed atom.")
+        if expected and pristine[next(iter(unmatched_pristine))].specie.symbol != expected:
+            raise ValueError("Removed atom does not match defect_species.")
     elif defect_type in ("substitutional", "substitution"):
-        if original_species is None:
-            raise ValueError("substitutional记录缺少 original_species/host_species，"
-                              "不知道要把该位点改回什么元素")
-        # 用 dopant_species 唯一定位（sampled 数据中 dopant 总是唯一的）
-        idx = _locate_defect_site_index(struct, defect_record, defect_species)
-        struct.replace(idx, original_species)
-
+        if unmatched_pristine or unmatched_defect or len(changed) != 1:
+            raise ValueError("Substitution pair must have exactly one species change.")
+        pi, di = changed[0]
+        original = defect_record.get("original_species") or defect_record.get("host_species")
+        dopant = defect_record.get("dopant_species")
+        if original and pristine[pi].specie.symbol != original:
+            raise ValueError("Host species does not match original_species.")
+        if dopant and defect[di].specie.symbol != dopant:
+            raise ValueError("Defect species does not match dopant_species.")
     elif defect_type == "interstitial":
-        idx = _locate_defect_site_index(struct, defect_record, defect_species)
-        struct.remove_sites([idx])
-
+        expected = defect_record.get("defect_species")
+        if len(unmatched_defect) != 1 or unmatched_pristine or changed:
+            raise ValueError("Interstitial pair must differ by exactly one added atom.")
+        if expected and defect[next(iter(unmatched_defect))].specie.symbol != expected:
+            raise ValueError("Added atom does not match defect_species.")
     else:
-        raise ValueError(f"未知的 defect_type '{defect_type}'，不知道怎么回填成完美晶体")
-
-    return struct
+        raise ValueError(f"Unsupported defect_type: {defect_type!r}")
 
 
 def _make_pristine_record(defect_record: dict) -> dict:
-    """
-    直接对该material任取的一条缺陷记录做回填，重构出对应的完美晶体，
-    包装成可以直接复用 _build_cp2k_input() 的"伪缺陷记录"。
-
-    defect_id 用 "pristine_<material>" 的md5哈希代替（母体没有真正的
-    defect_id，但保持32位十六进制字符串形式，其他地方到处出现的
-    defect_id[:8] 切片写法不需要特殊处理，天然对齐命名风格）。
-    """
+    """Return the matched pristine reference for this exact defect_id."""
     material = defect_record["material"]
-    defect_struct = Structure.from_dict(defect_record["defect_supercell"])
-    pristine_struct = _reconstruct_pristine_structure(defect_record, defect_struct)
+    defect_id = defect_record["defect_id"]
+    if not defect_record.get("pristine_supercell"):
+        raise ValueError(
+            f"Defect {defect_id} has no pristine_supercell. "
+            "Regenerate defect_structures.json using the updated data generator."
+        )
 
-    full_id = hashlib.md5(f"pristine_{material}".encode("utf-8")).hexdigest()
+    pristine = Structure.from_dict(defect_record["pristine_supercell"])
+    defect = Structure.from_dict(defect_record["defect_supercell"])
+    _validate_rigid_pair(pristine, defect, defect_record)
+
+    full_id = hashlib.md5(
+        f"pristine_{material}_{defect_id}".encode("utf-8")
+    ).hexdigest()
     return {
-        "defect_supercell": pristine_struct.as_dict(),
+        "defect_supercell": pristine.as_dict(),
         "material": material,
         "defect_type": "pristine",
         "defect_id": full_id,
@@ -500,116 +511,53 @@ def write_inputs_from_json(
         write_density_cube: bool = False,
 ) -> List[str]:
     """
-    从你的JSON文件批量生成CP2K输入文件。
-
-    推荐工作流（约 1k 条 .inp，保持材料/缺陷类型分布）:
-        from get_defect_data import create_sampled_datasets
-        defect_json, charge_json = create_sampled_datasets(
-            defect_json_path="data/defect_structures.json",
-            charge_json_path="data/charge_states.json",
-            target_charge_count=1000,   # 期望最终 .inp 数量
-            strategy="stratified",      # 按 (material, defect_type) 分层，最保分布
-        )
-        input_files = write_inputs_from_json(
-            defect_json_path=defect_json,
-            charge_json_path=charge_json,
-            output_dir="cp2k_inputs",
-            max_files=None,
-        )
-
-    注意: max_files 只是简单截断 charge_records 前 N 条，会破坏分布；
-    大规模缩减请务必先用 create_sampled_datasets / sample_defect_data。
-
-    母体（无缺陷）参考结构:
-        每个在本批次中实际出现过的 material，会额外生成一份 CHARGE 0、
-        不含缺陷的母体超胞 .inp（文件名里 defect_type=pristine，
-        defect_species=host），用于后续计算缺陷形成能等需要母体总能量
-        做参照的场景。
-
-        由于缺陷结构目前没有做任何弛豫，母体结构直接从该material任取一条
-        缺陷记录"回填"重构得到，不需要额外读取/存储单独的host结构：
-          - defect_type=vacancy       : 按 defect_species（或 original_species /
-            host_species）+ defect_frac_coords（或 defect_site_frac_coords /
-            vacancy_frac_coords）把被移走的原子放回去
-          - defect_type=substitutional: 把 dopant_species 对应的位点改回
-            original_species/host_species；位点优先用 defect_site_index /
-            site_index 定位，缺失时退化为按元素种类唯一匹配
-          - defect_type=interstitial  : 把 defect_species 对应的位点删掉，
-            定位方式同上
-        若某条记录缺少必要字段（如 vacancy 缺坐标、substitutional 缺
-        original_species，或元素种类不唯一又没给下标）导致无法回填，会
-        跳过该材料的母体文件生成并打印提示，不会中断整个批次。
-        设 include_pristine=False 可以关闭这个行为，只生成缺陷态。
-
-    Args:
-        defect_json_path: defect_structures.json 路径
-        charge_json_path: charge_states.json 路径
-        output_dir: 输出目录
-        max_files: 最大生成文件数（仅用于快速测试；正式缩减请用上游采样），None=全部
-        include_pristine: 是否为本批次中出现的每个material额外生成一份
-                           母体（无缺陷）参考 .inp，默认开启
-        write_density_cube: 是否输出E_DENSITY_CUBE，默认关闭（下游
-                             parse_cp2k_output()不使用它，开启会显著增加
-                             内存/磁盘占用，仅在确实需要电荷密度可视化时打开）
-
-    Returns:
-        生成的文件路径列表（缺陷态在前，母体参考在后）
+    Generate fixed-coordinate single-point inputs. Each defect_id has its
+    own pristine reference, shared only among that defect's charge states.
     """
     with open(defect_json_path, "r") as f:
         defect_records = json.load(f)
     with open(charge_json_path, "r") as f:
         charge_records = json.load(f)
 
-    # 建立 defect_id -> defect_record 的查找表
     defect_lookup = {d["defect_id"]: d for d in defect_records}
-
     os.makedirs(output_dir, exist_ok=True)
     generated_files = []
-
-    # 记录本批次实际用到的 material -> 任意一条对应的 defect_record
-    # （用来去该material的host_supercell等字段，同一material只需生成一份母体）
-    materials_seen: Dict[str, dict] = {}
+    pristine_records = {}
 
     for i, charge_rec in enumerate(charge_records):
-        if max_files and i >= max_files:
+        if max_files is not None and i >= max_files:
             break
-
         defect_id = charge_rec["defect_id"]
-        charge_state = charge_rec["charge_state"]
+        if defect_id not in defect_lookup:
+            raise KeyError(f"Unknown defect_id in charge record: {defect_id}")
         defect_record = defect_lookup[defect_id]
-
-        # 获取材料预设
         material = defect_record["material"]
         preset = _get_material_preset(material)
-        materials_seen.setdefault(material, defect_record)
 
-        filepath = _write_single_input(defect_record, charge_state, preset, output_dir,
-                                        write_density_cube=write_density_cube)
-        generated_files.append(filepath)
+        # Validate the pair before writing the defect input.
+        if defect_id not in pristine_records:
+            pristine_records[defect_id] = _make_pristine_record(defect_record)
+
+        generated_files.append(_write_single_input(
+            defect_record, int(charge_rec["charge_state"]), preset, output_dir,
+            write_density_cube=write_density_cube
+        ))
 
     n_defect_files = len(generated_files)
-
-    # 顺带为本批次涉及的每个material生成一份母体（无缺陷）参考 .inp
-    # —— 直接对该material任取的一条缺陷记录做"回填"重构，不需要额外的
-    # host/bulk结构字段（缺陷本身没做弛豫，所以这个回填是精确的）。
     n_pristine_files = 0
     if include_pristine:
-        for material, sample_record in materials_seen.items():
-            try:
-                pristine_record = _make_pristine_record(sample_record)
-            except (ValueError, KeyError) as e:
-                print(f"[WARN] material '{material}' 无法从缺陷记录回填重构母体结构"
-                      f"（{e}），跳过母体 .inp 生成。")
-                continue
-
-            preset = _get_material_preset(material)
-            filepath = _write_single_input(pristine_record, 0, preset, output_dir,
-                                            write_density_cube=write_density_cube)
-            generated_files.append(filepath)
+        for pristine_record in pristine_records.values():
+            preset = _get_material_preset(pristine_record["material"])
+            generated_files.append(_write_single_input(
+                pristine_record, 0, preset, output_dir,
+                write_density_cube=write_density_cube
+            ))
             n_pristine_files += 1
 
-    print(f"Generated {n_defect_files} defect + {n_pristine_files} pristine "
-          f"CP2K input files ({len(generated_files)} total) in {output_dir}/")
+    print(
+        f"Generated {n_defect_files} defect + {n_pristine_files} matched pristine "
+        f"CP2K input files ({len(generated_files)} total) in {output_dir}/"
+    )
     return generated_files
 
 
@@ -617,70 +565,99 @@ def write_inputs_from_json(
 
 def parse_cp2k_output(out_path: str) -> dict:
     """
-    解析CP2K输出文件，提取训练SE3网络所需的核心物理量。
-
-    Returns:
-        dict with keys:
-        - total_energy (Hartree)
-        - forces (Nx3 array, Hartree/Bohr)
-        - stress (6-component array, bar)
-        - mulliken_charges
-        - hirshfeld_charges
-        - lowdin_charges
-        - homo_energy, lumo_energy, gap (eV)
+    Parse CP2K output. Energy is usable only if the final SCF converged,
+    CP2K terminated normally, and the final total energy is finite.
     """
-    # 这里我给出框架和关键正则表达式，你可以封装成解析类
     with open(out_path, "r") as f:
         text = f.read()
 
-    result = {}
+    result = {
+        "success": False,
+        "scf_converged": False,
+        "normal_termination": False,
+        "total_energy_Ha": None,
+    }
 
-    # 总能量
-    m = re.search(r'ENERGY\| Total FORCE_EVAL.*?(\S+)$', text, re.MULTILINE)
-    if m:
-        result["total_energy_Ha"] = float(m.group(1))
+    scf_statuses = list(re.finditer(
+        r"SCF run\s+(NOT\s+)?converged", text, flags=re.IGNORECASE
+    ))
+    if scf_statuses:
+        result["scf_converged"] = scf_statuses[-1].group(1) is None
 
-    # 原子力（在 "ATOMIC FORCES" 后的表格中）
-    # 格式通常是每行：元素 idx X Y Z
+    result["normal_termination"] = (
+        re.search(r"PROGRAM ENDED AT", text, flags=re.IGNORECASE) is not None
+        and re.search(r"PROGRAM STOPPED IN", text, flags=re.IGNORECASE) is None
+    )
+
+    energy_matches = re.findall(
+        r"^\s*ENERGY\|\s+Total FORCE_EVAL.*?([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?)\s*$",
+        text, flags=re.MULTILINE
+    )
+    energy = None
+    if energy_matches:
+        try:
+            energy = float(energy_matches[-1].replace("D", "E").replace("d", "e"))
+        except (TypeError, ValueError):
+            energy = None
+
+    result["success"] = bool(
+        result["scf_converged"]
+        and result["normal_termination"]
+        and energy is not None
+        and np.isfinite(energy)
+    )
+    if result["success"]:
+        result["total_energy_Ha"] = energy
+    else:
+        reasons = []
+        if not result["scf_converged"]:
+            reasons.append("final_scf_not_converged_or_missing")
+        if not result["normal_termination"]:
+            reasons.append("abnormal_or_unconfirmed_termination")
+        if energy is None or not np.isfinite(energy):
+            reasons.append("missing_or_nonfinite_total_energy")
+        result["failure_reasons"] = reasons
+
     force_section = re.search(
-        r'ATOMIC FORCES.*?\n(.*?)(?:\n\s*\n|SUM OF ATOMIC FORCES)',
+        r"ATOMIC FORCES.*?\n(.*?)(?:\n\s*\n|SUM OF ATOMIC FORCES)",
         text, re.DOTALL
     )
     if force_section:
-        lines = force_section.group(1).strip().split('\n')
         forces = []
-        for line in lines:
+        for line in force_section.group(1).strip().split("\n"):
             parts = line.split()
             if len(parts) >= 4:
-                forces.append([float(x) for x in parts[-3:]])
-        result["forces_Ha_per_Bohr"] = forces
+                try:
+                    forces.append([float(x) for x in parts[-3:]])
+                except ValueError:
+                    continue
+        if forces:
+            result["forces_Ha_per_Bohr"] = forces
 
-    # 应力张量
-    m = re.search(r'STRESS TENSOR.*?\[bar\].*?\n(.*?)(?:\n\s*\n)', text, re.DOTALL)
-    if m:
-        # 提取 x,y,z,x, y,z,x,y,z 分量
-        pass
-
-    # Hirshfeld电荷
     hirshfeld_section = re.search(
-        r'Hirshfeld Charges.*?\n.*?\n(.*?)(?:\n\s*\n|Total)',
+        r"Hirshfeld Charges.*?\n.*?\n(.*?)(?:\n\s*\n|Total)",
         text, re.DOTALL
     )
     if hirshfeld_section:
-        lines = hirshfeld_section.group(1).strip().split('\n')
         charges = []
-        for line in lines:
+        for line in hirshfeld_section.group(1).strip().split("\n"):
             parts = line.split()
             if len(parts) >= 2:
-                charges.append(float(parts[-1]))
-        result["hirshfeld_charges"] = charges
+                try:
+                    charges.append(float(parts[-1]))
+                except ValueError:
+                    continue
+        if charges:
+            result["hirshfeld_charges"] = charges
 
-    # HOMO/LUMO
-    m = re.search(r'HOMO - LUMO.*?(\S+)\s+(\S+)\s+(\S+)', text)
+    m = re.search(r"HOMO - LUMO.*?(\S+)\s+(\S+)\s+(\S+)", text)
     if m:
-        result["homo_eV"] = float(m.group(1))
-        result["lumo_eV"] = float(m.group(2))
-        result["gap_eV"] = float(m.group(3))
+        try:
+            result["homo_eV"] = float(m.group(1))
+            result["lumo_eV"] = float(m.group(2))
+            result["gap_eV"] = float(m.group(3))
+        except ValueError:
+            pass
 
     return result
 

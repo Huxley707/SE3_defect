@@ -79,8 +79,8 @@ from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 # ====================== configuration ======================
 
-MP_API_KEY = "J1uYn8CaW0o9oUo7S60H2mjJDVPDs0Qm"  # https://materialsproject.org
-mpr = MPRester(MP_API_KEY)
+MP_API_KEY = os.environ.get("MP_API_KEY")
+mpr = None  # Initialized lazily so local-CIF workflows do not require an MP key.
 
 TARGET_MATERIALS = {
     "TiO2_anatase": "mp-390",
@@ -133,6 +133,13 @@ def _to_primitive(structure: Structure) -> Structure:
 
 def get_primitive_structure_from_mp(mp_id: str) -> Structure:
     """Fetch a structure from Materials Project by id and reduce it."""
+    global mpr
+    if not MP_API_KEY:
+        raise RuntimeError(
+            "Set the Materials Project API key in the MP_API_KEY environment variable."
+        )
+    if mpr is None:
+        mpr = MPRester(MP_API_KEY)
     try:
         structure = mpr.get_structure_by_material_id(mp_id)
     except IndexError as exc:
@@ -142,7 +149,6 @@ def get_primitive_structure_from_mp(mp_id: str) -> Structure:
             f"Double check the ID at https://next-gen.materialsproject.org/materials/{mp_id}"
         ) from exc
     return _to_primitive(structure)
-
 
 def load_materials_from_cifs(cif_dir: str, pattern: str = "*.cif"):
     """Yield (material_name, Structure, cif_path) for every readable,
@@ -297,6 +303,34 @@ def local_environment_features(oxi_structure: Structure, site_index: int) -> dic
 # ====================== main defect generation ======================
 
 
+def _build_matching_pristine_supercell(
+        primitive: Structure, defect_supercell: Structure) -> Structure:
+    """Build the pristine cell using this defect's exact integer supercell matrix."""
+    transform_float = (
+        defect_supercell.lattice.matrix
+        @ np.linalg.inv(primitive.lattice.matrix)
+    )
+    transform = np.rint(transform_float).astype(int)
+    if not np.allclose(transform_float, transform, atol=1e-6, rtol=0):
+        raise ValueError(
+            "Defect supercell lattice is not an integer transform of the "
+            "primitive host lattice; refusing to create a mismatched pristine."
+        )
+    if round(float(np.linalg.det(transform))) <= 0:
+        raise ValueError("Invalid or non-positive defect supercell transformation.")
+
+    pristine = primitive.copy()
+    pristine.make_supercell(transform)
+    if not np.allclose(
+        pristine.lattice.matrix, defect_supercell.lattice.matrix,
+        atol=1e-5, rtol=0
+    ):
+        raise ValueError(
+            "Rebuilt pristine lattice does not match the defect supercell lattice."
+        )
+    return pristine
+
+
 def generate_defect_dataset(material_name: str, source: dict):
     """Returns (primitive_structure, list_of_defect_records,
     list_of_charge_state_records) for one material.
@@ -326,6 +360,7 @@ def generate_defect_dataset(material_name: str, source: dict):
         site_idx = find_site_index(prim, vac.site.frac_coords)
         local_env = local_environment_features(oxi_struct, site_idx)
         sc_struct = vac.get_supercell_structure(max_atoms=MAX_SC_ATOMS)
+        pristine_sc = _build_matching_pristine_supercell(prim, sc_struct)
 
         defect_id = str(uuid.uuid4())
         defect_records.append({
@@ -338,6 +373,7 @@ def generate_defect_dataset(material_name: str, source: dict):
             "multiplicity": vac.multiplicity,
             "defect_frac_coords": vac.site.frac_coords.tolist(),
             "defect_supercell": sc_struct.as_dict(),
+            "pristine_supercell": pristine_sc.as_dict(),
             "local_environment": local_env,
         })
 
@@ -370,6 +406,7 @@ def generate_defect_dataset(material_name: str, source: dict):
                 sub.site.specie, "element") else str(sub.site.specie)
             local_env = local_environment_features(oxi_struct, site_idx)
             sc_struct = sub.get_supercell_structure(max_atoms=MAX_SC_ATOMS)
+            pristine_sc = _build_matching_pristine_supercell(prim, sc_struct)
 
             defect_id = str(uuid.uuid4())
             defect_records.append({
@@ -383,6 +420,7 @@ def generate_defect_dataset(material_name: str, source: dict):
                 "multiplicity": sub.multiplicity,
                 "defect_frac_coords": sub.site.frac_coords.tolist(),
                 "defect_supercell": sc_struct.as_dict(),
+                "pristine_supercell": pristine_sc.as_dict(),
                 "local_environment": local_env,
             })
 
