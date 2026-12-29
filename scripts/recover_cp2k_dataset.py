@@ -205,8 +205,7 @@ def _parse_input(path: Path) -> dict:
     signature_payload = {
         k: settings[k] for k in (
             "run_type", "basis_set_file", "potential_file", "cutoff",
-            "rel_cutoff", "eps_default", "eps_scf", "xc_functional",
-            "kind_settings"
+            "rel_cutoff", "eps_default", "eps_scf", "xc_functional"
         )
     }
     settings_signature = hashlib.sha256(
@@ -310,6 +309,24 @@ def _parse_output(path: Optional[Path]) -> dict:
         "energy_Ha": last_energy if success else None,
         "status": "valid" if success else ";".join(reasons),
     }
+
+
+def _settings_compatible(pristine: dict, defect: dict) -> bool:
+    """Compare global DFT settings and KIND settings for shared elements only.
+
+    Vacancies and substitutions legitimately change the set of KIND blocks.
+    A removed host element or added dopant must therefore not make the entire
+    settings dictionaries unequal; settings for every shared element must
+    still match exactly.
+    """
+    if pristine["settings_signature"] != defect["settings_signature"]:
+        return False
+    p_kinds = pristine.get("settings", {}).get("kind_settings", {})
+    d_kinds = defect.get("settings", {}).get("kind_settings", {})
+    shared = set(p_kinds) & set(d_kinds)
+    if not shared:
+        return False
+    return all(p_kinds[element] == d_kinds[element] for element in shared)
 
 
 def _periodic_match(pristine: Structure, defect: Structure, tol: float) -> dict:
@@ -465,10 +482,10 @@ def scan(inputs_root: Path, outputs_root: Path, output_dir: Path, tolerance: flo
                         "reason": f"defect_species_tag_mismatch:{observed}!={tag}"
                     })
                     continue
-            if pristine["settings_signature"] != defect["settings_signature"]:
+            if not _settings_compatible(pristine, defect):
                 rejected.append({
                     "pristine_input": pristine["input_name"],
-                    "reason": "core_dft_settings_mismatch"
+                    "reason": "global_or_shared_element_dft_settings_mismatch"
                 })
                 continue
             passing.append((pristine, geometry))
