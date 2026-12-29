@@ -14,3 +14,5 @@ structure_integrity_report.json
 .venv
 .idea
 /scripts
+/strat_out
+/_pycache_
