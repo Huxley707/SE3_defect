@@ -177,8 +177,22 @@ def _parse_input(path: Path) -> dict:
     )
     # Compare only core numerical/functional settings. Spin and multiplicity
     # are recorded but deliberately not used as a ground-state assertion.
+    kind_settings = {}
+    for kind_match in re.finditer(
+        r"&KIND\s+(\S+)(.*?)&END\s+KIND",
+        text, re.IGNORECASE | re.DOTALL
+    ):
+        kind_name, kind_body = kind_match.groups()
+        kind_settings[kind_name.upper()] = {
+            "basis_set": _first_value(kind_body, r"^\s*BASIS_SET\s+(.+)$"),
+            "potential": _first_value(kind_body, r"^\s*POTENTIAL\s+(.+)$"),
+            "dft_plus_u_l": _first_value(kind_body, r"^\s*L\s+(\d+)"),
+            "dft_plus_u": _first_value(kind_body, rf"^\s*U_MINUS_J\s+({FLOAT})"),
+        }
     settings = {
         "run_type": run_type,
+        "basis_set_file": _first_value(dft, r"^\s*BASIS_SET_FILE_NAME\s+(.+)$"),
+        "potential_file": _first_value(dft, r"^\s*POTENTIAL_FILE_NAME\s+(.+)$"),
         "cutoff": _first_value(dft, rf"^\s*CUTOFF\s+({FLOAT})"),
         "rel_cutoff": _first_value(dft, rf"^\s*REL_CUTOFF\s+({FLOAT})"),
         "eps_default": _first_value(dft, rf"^\s*EPS_DEFAULT\s+({FLOAT})"),
@@ -186,10 +200,15 @@ def _parse_input(path: Path) -> dict:
         "xc_functional": _first_value(dft, r"&XC_FUNCTIONAL\s+([A-Z0-9_+-]+)"),
         "multiplicity": _first_value(dft, r"^\s*MULTIPLICITY\s+(\d+)"),
         "uks": _first_value(dft, r"^\s*UNRESTRICTED_KOHN_SHAM\s+(\S+)"),
+        "kind_settings": kind_settings,
     }
-    signature_payload = {k: settings[k] for k in (
-        "run_type", "cutoff", "rel_cutoff", "eps_default", "eps_scf", "xc_functional"
-    )}
+    signature_payload = {
+        k: settings[k] for k in (
+            "run_type", "basis_set_file", "potential_file", "cutoff",
+            "rel_cutoff", "eps_default", "eps_scf", "xc_functional",
+            "kind_settings"
+        )
+    }
     settings_signature = hashlib.sha256(
         json.dumps(signature_payload, sort_keys=True).encode()
     ).hexdigest()
