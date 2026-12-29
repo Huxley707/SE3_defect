@@ -31,8 +31,11 @@ except ImportError as exc:  # pragma: no cover - environment dependent
 
 
 FLOAT = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?"
-ENERGY_RE = re.compile(
-    rf"^\s*ENERGY\|\s+Total FORCE_EVAL.*?({FLOAT})\s*$", re.IGNORECASE
+ENERGY_HEADER_RE = re.compile(
+    r"^\s*ENERGY\|\s+Total FORCE_EVAL.*?energy\b", re.IGNORECASE
+)
+ENERGY_VALUE_RE = re.compile(
+    rf"\[a\.u\.\]\s*:\s*({FLOAT})", re.IGNORECASE
 )
 SCF_RE = re.compile(r"SCF run\s+(NOT\s+)?converged", re.IGNORECASE)
 NAME_RE = re.compile(
@@ -265,23 +268,40 @@ def _parse_output(path: Optional[Path]) -> dict:
     last_scf = None
     last_energy = None
     normal_end = False
-    abnormal_end = False
+    awaiting_energy_value = False
     try:
         with path.open("r", encoding="utf-8", errors="replace") as stream:
             for line in stream:
                 scf = SCF_RE.search(line)
                 if scf:
                     last_scf = scf.group(1) is None
-                energy = ENERGY_RE.search(line)
-                if energy:
-                    try:
-                        last_energy = float(energy.group(1).replace("D", "E").replace("d", "e"))
-                    except ValueError:
-                        last_energy = None
+
+                # CP2K may print the ENERGY header and its [a.u.] value
+                # on separate lines. Parse both the one-line and wrapped forms.
+                if ENERGY_HEADER_RE.search(line):
+                    awaiting_energy_value = True
+                    energy = ENERGY_VALUE_RE.search(line)
+                    if energy:
+                        try:
+                            last_energy = float(
+                                energy.group(1).replace("D", "E").replace("d", "e")
+                            )
+                        except ValueError:
+                            last_energy = None
+                        awaiting_energy_value = False
+                elif awaiting_energy_value:
+                    energy = ENERGY_VALUE_RE.search(line)
+                    if energy:
+                        try:
+                            last_energy = float(
+                                energy.group(1).replace("D", "E").replace("d", "e")
+                            )
+                        except ValueError:
+                            last_energy = None
+                        awaiting_energy_value = False
+
                 if "PROGRAM ENDED AT" in line.upper():
                     normal_end = True
-                if "PROGRAM STOPPED IN" in line.upper():
-                    abnormal_end = True
     except OSError as exc:
         return {
             "output_path": str(path), "success": False, "scf_converged": False,
@@ -289,7 +309,9 @@ def _parse_output(path: Optional[Path]) -> dict:
             "status": "output_read_error: " + str(exc)
         }
     converged = last_scf is True
-    normal = normal_end and not abnormal_end
+    # "PROGRAM STOPPED IN <directory>" is part of CP2K's normal footer;
+    # PROGRAM ENDED AT is the positive normal-termination marker.
+    normal = normal_end
     finite_energy = last_energy is not None and math.isfinite(last_energy)
     success = converged and normal and finite_energy
     reasons = []
@@ -615,6 +637,21 @@ def scan(inputs_root: Path, outputs_root: Path, output_dir: Path, tolerance: flo
         "inputs_parsed": len(records),
         "input_parse_errors": len(parse_errors),
         "outputs_valid": sum(1 for r in records if r["output"]["success"]),
+        "output_match_status_counts": dict(Counter(r["output_match_status"] for r in records)),
+        "output_status_counts": dict(Counter(r["output"]["status"] for r in records)),
+        "scf_converged_count": sum(1 for r in records if r["output"]["scf_converged"]),
+        "normal_termination_count": sum(1 for r in records if r["output"]["normal_termination"]),
+        "energy_parsed_count": sum(
+            1 for r in records
+            if r["output"]["energy_Ha"] is not None or r["output"]["status"] == "valid"
+        ),
+        "unmatched_output_files": [
+            str(p.resolve()) for p in output_files
+            if str(p.resolve()) not in {
+                r["output"].get("output_path") for r in records
+                if r["output"].get("output_path")
+            }
+        ],
         "pristine_inputs": sum(1 for r in records if r.get("defect_type") == "pristine"),
         "validated_energy_pairs": len(pairs),
         "unpaired_defect_inputs": len(unpaired),
