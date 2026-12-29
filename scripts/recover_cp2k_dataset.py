@@ -328,7 +328,9 @@ def _parse_output(path: Optional[Path]) -> dict:
         "success": success,
         "scf_converged": converged,
         "normal_termination": normal,
-        "energy_Ha": last_energy if success else None,
+        # Retain a parsed finite energy for diagnostics even when another
+        # validation gate fails. Pair construction still requires success=True.
+        "energy_Ha": last_energy if finite_energy else None,
         "status": "valid" if success else ";".join(reasons),
     }
 
