@@ -353,19 +353,12 @@ def _build_cp2k_input(defect_record: dict,
     return textwrap.dedent(input_str)
 
 
-# ====================== 母体（无缺陷）结构支持 ======================
+# ====================== matched pristine reference validation ======================
 #
-# 缺陷结构目前没有做任何弛豫，所以完美晶体可以直接从缺陷记录自身的描述
-# "回填"重构出来，不需要额外读取/存储单独的host/bulk/pristine结构：
-#   - vacancy（空位）      : 把被移走的原子按记录的位置放回去
-#   - substitutional（替位）: 把替换进来的原子改回原来的元素
-#   - interstitial（间隙）  : 把插入进来的原子删掉
-# 电荷统一在写入时显式配平为0。
-#
-# 与 sampled JSON 字段对齐：
-#   vacancy        → defect_species (被移走的物种) + defect_frac_coords
-#   substitutional → original_species (宿主) + dopant_species (替位原子)
-#                   + defect_frac_coords（定位优先用唯一 dopant 匹配）
+# Every defect record must carry its own pristine_supercell generated with
+# the same supercell transformation. We intentionally do not reconstruct a
+# missing vacancy atom from primitive-cell fractional coordinates: those
+# coordinates do not belong to an arbitrary supercell coordinate frame.
 
 def _locate_defect_site_index(struct: Structure, defect_record: dict,
                                fallback_species: Optional[str]) -> int:
