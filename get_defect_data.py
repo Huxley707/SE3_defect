@@ -80,11 +80,7 @@ from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 # ====================== configuration ======================
 
 MP_API_KEY = os.environ.get("MP_API_KEY")
-if not MP_API_KEY:
-    raise RuntimeError(
-        "Set the Materials Project API key in the MP_API_KEY environment variable."
-    )
-mpr = MPRester(MP_API_KEY)
+mpr = None  # Initialized lazily so local-CIF workflows do not require an MP key.
 
 TARGET_MATERIALS = {
     "TiO2_anatase": "mp-390",
@@ -137,6 +133,13 @@ def _to_primitive(structure: Structure) -> Structure:
 
 def get_primitive_structure_from_mp(mp_id: str) -> Structure:
     """Fetch a structure from Materials Project by id and reduce it."""
+    global mpr
+    if not MP_API_KEY:
+        raise RuntimeError(
+            "Set the Materials Project API key in the MP_API_KEY environment variable."
+        )
+    if mpr is None:
+        mpr = MPRester(MP_API_KEY)
     try:
         structure = mpr.get_structure_by_material_id(mp_id)
     except IndexError as exc:
@@ -146,7 +149,6 @@ def get_primitive_structure_from_mp(mp_id: str) -> Structure:
             f"Double check the ID at https://next-gen.materialsproject.org/materials/{mp_id}"
         ) from exc
     return _to_primitive(structure)
-
 
 def load_materials_from_cifs(cif_dir: str, pattern: str = "*.cif"):
     """Yield (material_name, Structure, cif_path) for every readable,
